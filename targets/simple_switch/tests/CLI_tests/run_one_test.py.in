@@ -5,146 +5,198 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import sys
-import subprocess
+import argparse
+import contextlib
+import difflib
+import errno
+import fcntl
 import os
-import time
-import random
 import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
 
-# Class written by Mihai Budiu, for Barefoot Networks, Inc.
+BIND_ERROR = "Thrift returned an exception when trying to bind to port"
+DEFAULT_SWITCH = "@abs_top_builddir@/targets/simple_switch/simple_switch"
+DEFAULT_THRIFT_PY = "@abs_top_builddir@/thrift_src/gen-py"
+TOOLS_DIR = "@abs_top_srcdir@/tools"
 
 
-class ConcurrentInteger(object):
-    # Generates exclusive integers in a range 0-max
-    # in a way which is safe across multiple processes.
-    # It uses a simple form of locking using folder names.
-    # This is necessary because this script may be invoked
-    # concurrently many times by make, and we need the many simulator instances
-    # to use different port numbers.
-    def __init__(self, folder, max):
-        self.folder = folder
-        self.max = max
-
-    def lockName(self, value):
-        return "lock_" + str(value)
-
-    def release(self, value):
-        os.rmdir(self.lockName(value))
-
-    def generate(self):
-        # try 10 times
-        for i in range(0, 10):
-            index = random.randint(0, self.max)
-            file = self.lockName(index)
+def pick_free_port():
+    no_ipv6 = (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL)
+    for _ in range(16):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("", 0))
+            port = sock.getsockname()[1]
+            if not socket.has_ipv6 or not hasattr(socket, "IPV6_V6ONLY"):
+                return port
             try:
-                os.makedirs(file)
-                os.rmdir(file)
-                return index
-            except:
-                time.sleep(1)
+                with socket.socket(
+                    socket.AF_INET6, socket.SOCK_STREAM
+                ) as sock6:
+                    sock6.setsockopt(
+                        socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1
+                    )
+                    sock6.bind(("::", port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    continue
+                if exc.errno not in no_ipv6:
+                    raise
+            return port
+    raise OSError(errno.EADDRINUSE, "Could not find a free port")
+
+
+def wait_for_thrift(proc, port, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and proc.poll() is None:
+        for host in ("127.0.0.1", "::1"):
+            try:
+                with socket.create_connection((host, port), timeout=0.1):
+                    return host if proc.poll() is None else None
+            except OSError:
+                pass
+        time.sleep(0.02)
+    return None
+
+
+def stop_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def parse_data(text, delimiter):
+    escaped = re.escape(delimiter)
+    return re.findall(r"{0}(.*?)(?={0})".format(escaped), text, re.DOTALL)
+
+
+def run_test(args, json_path, command_path, expected, tmpdir):
+    sub_env = os.environ.copy()
+    paths = [args.thrift_py_dir, os.path.abspath(TOOLS_DIR)]
+    if sub_env.get("PYTHONPATH"):
+        paths.append(sub_env["PYTHONPATH"])
+    sub_env["PYTHONPATH"] = os.pathsep.join(paths)
+    sub_env["PYTHONIOENCODING"] = "utf-8"
+
+    for attempt in range(5):
+        log_path = os.path.join(tmpdir, "switch-{}.log".format(attempt))
+        ipc_addr = "ipc://" + os.path.join(tmpdir, "n-{}.ipc".format(attempt))
+        simple_switch_p = None
+        host = None
+        result = None
+        timed_out = None
+        try:
+            with open(__file__, "rb") as lock_file:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_file, fcntl.LOCK_EX)
+                port = pick_free_port()
+                switch_cmd = [
+                    args.simple_switch, json_path, "--thrift-port", str(port),
+                    "--device-id", str(os.getpid()),
+                    "--notifications-addr", ipc_addr,
+                ]
+                with open(log_path, "wb") as log_file:
+                    simple_switch_p = subprocess.Popen(
+                        switch_cmd, stdin=subprocess.DEVNULL,
+                        stdout=log_file, stderr=subprocess.STDOUT,
+                    )
+                host = wait_for_thrift(simple_switch_p, port)
+
+            if host is not None:
+                cmd = [sys.executable, "-B", "-m", "runtime_CLI",
+                       "--thrift-port", str(port)]
+                if not any(a == "--thrift-ip" or a.startswith("--thrift-ip=")
+                           for a in args.cli_extra_args):
+                    cmd += ["--thrift-ip", host]
+                cmd += args.cli_extra_args
+                with open(command_path, "rb") as cmd_file:
+                    result = subprocess.run(
+                        cmd, stdin=cmd_file, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, env=sub_env,
+                        cwd=tmpdir, timeout=30,
+                    )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = exc
+        finally:
+            stop_process(simple_switch_p)
+
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            switch_log = f.read()
+        if host is None or BIND_ERROR in switch_log:
+            if BIND_ERROR in switch_log and attempt < 4:
                 continue
-        return None
+            print("simple_switch failed on port {} (exit {}):\n{}".format(
+                port, simple_switch_p.returncode, switch_log), file=sys.stderr)
+            return 2
+        if timed_out is not None:
+            err = (timed_out.stderr or b"").decode("utf-8", "replace")
+            print("runtime_CLI timed out after {}s:\n{}\n{}".format(
+                timed_out.timeout, err, switch_log), file=sys.stderr)
+            return 3
+        out = result.stdout.decode("utf-8", "replace")
+        err = result.stderr.decode("utf-8", "replace")
+        if result.returncode != 0:
+            print("runtime_CLI failed (exit {}):\n{}\n{}\n{}".format(
+                result.returncode, out, err, switch_log), file=sys.stderr)
+            return 3
+        marker = out.find("RuntimeCmd: ")
+        if marker == -1:
+            print("Missing 'RuntimeCmd: ' marker in output:\n{}\n{}".format(
+                out, err), file=sys.stderr)
+            return 4
+        out_parsed = parse_data(out[marker:], "RuntimeCmd: ")
+        if out_parsed == expected:
+            return 0
+        diff = "".join(difflib.unified_diff(
+            "????\n".join(expected).splitlines(True),
+            "????\n".join(out_parsed).splitlines(True),
+            fromfile="expected", tofile="actual",
+        ))
+        print("Output mismatch:\n{}\n{}".format(diff, err), file=sys.stderr)
+        return 4
 
 
 def main():
-    if len(sys.argv) < 4:
-        sys.exit(1)
-    testdata_dir = sys.argv[1]
-    testname = sys.argv[2]
-    jsonname = sys.argv[3]
-    CLI_extra_args = sys.argv[4:]
+    signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--simple-switch", default=DEFAULT_SWITCH)
+    parser.add_argument("--thrift-py-dir", default=DEFAULT_THRIFT_PY)
+    parser.add_argument("testdata_dir")
+    parser.add_argument("testname")
+    parser.add_argument("jsonname")
+    parser.add_argument("cli_extra_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.cli_extra_args[:1] == ["--"]:
+        args.cli_extra_args.pop(0)
+    args.thrift_py_dir = os.path.abspath(args.thrift_py_dir)
+    if os.sep in args.simple_switch:
+        args.simple_switch = os.path.abspath(args.simple_switch)
 
-    command_path = os.path.join(testdata_dir, testname + ".in")
-    output_path = os.path.join(testdata_dir, testname + ".out")
-    json_path = os.path.join(testdata_dir, jsonname)
+    command_path = os.path.join(args.testdata_dir, args.testname + ".in")
+    output_path = os.path.join(args.testdata_dir, args.testname + ".out")
+    json_path = os.path.join(args.testdata_dir, args.jsonname)
+    for path in (command_path, output_path, json_path):
+        if not os.path.isfile(path):
+            print("Missing test data file: {}".format(path), file=sys.stderr)
+            return 2
+    with open(output_path, "r", encoding="utf-8") as f:
+        expected = parse_data(f.read(), "????\n")
 
-    concurrent = ConcurrentInteger(os.getcwd(), 1000)
-    rand = concurrent.generate()
-    if rand is None:
-        sys.exit(2)
-    thrift_port = str(9090 + rand)
-    device_id = str(rand)
-    # TODO(antonin): fragile if the name changes in the bmv2 code
-    rpc_path = "/tmp/bmv2-{}-notifications.ipc".format(device_id)
-
-    # makes sure that the switch will start right away
-    simple_switch_p = subprocess.Popen(
-        ["@abs_top_builddir@/targets/simple_switch/simple_switch", "-h"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    simple_switch_p.wait()
-
-    # start simple_switch
-    simple_switch_p = subprocess.Popen(
-        ["@abs_top_builddir@/targets/simple_switch/simple_switch",
-         json_path, "--thrift-port", thrift_port, "--device-id", device_id],
-        stdout=subprocess.PIPE)
-    # while True:
-    #     line = simple_switch_p.stdout.readline()
-    #     if "Thrift" in line:
-    #         break
-
-    time.sleep(1)
-
-    def cleanup():
-        simple_switch_p.kill()
-        try:
-            os.remove(rpc_path)
-        except:
-            pass
-
-    cmd = ["@abs_top_srcdir@/tools/runtime_CLI.py",
-           "--thrift-port", thrift_port]
-    cmd += CLI_extra_args
-    out = None
-    with open(command_path, "r") as f:
-        sub_env = os.environ.copy()
-        pythonpath = ""
-        if "PYTHONPATH" in sub_env:
-            pythonpath = sub_env["PYTHONPATH"] + ":"
-        sub_env["PYTHONPATH"] = pythonpath + \
-            "@abs_top_builddir@/thrift_src/gen-py/"
-        p = subprocess.Popen(cmd, stdin=f, stdout=subprocess.PIPE, env=sub_env)
-        out, _ = p.communicate()
-        rc = p.returncode
-
-        if rc:
-            cleanup()
-            sys.exit(3)
-
-    assert(out)
-    out = out.decode()
-
-    def parse_data(s, pattern):
-        m = re.findall("{}(.*?)(?={})".format(pattern, pattern), s,
-                       re.DOTALL)
-        return m
-
-    # remove noise
-    out = out[out.find("RuntimeCmd: "):]
-    out_parsed = parse_data(out, "RuntimeCmd: ")
-
-    with open(output_path, "r") as f:
-        expected_parse = parse_data(f.read(), "\?\?\?\?\n")
-        success = True
-        if len(out_parsed) != len(expected_parse):
-            success = False
-        for o, e in zip(out_parsed, expected_parse):
-            if o != e:
-                success = False
-
-        if success:
-            cleanup()
-            sys.exit(0)
-        else:
-            print("Expected")
-            print("\n".join(expected_parse))
-            print("But got")
-            print("\n".join(out_parsed))
-
-    cleanup()
-    sys.exit(4)
+    tmp_dir = tempfile.gettempdir()
+    if len(os.fsencode(tmp_dir)) > 70 and os.access("/tmp", os.W_OK | os.X_OK):
+        tmp_dir = "/tmp"
+    with tempfile.TemporaryDirectory(prefix="bmv2-cli-", dir=tmp_dir) as tmp:
+        return run_test(args, json_path, command_path, expected, tmp)
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(main())
