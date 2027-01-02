@@ -78,4 +78,8 @@ if(ENABLE_PACKET_TRACE)
   endforeach()
 endif()
 
+if(WITH_THRIFT AND BUILD_TESTING)
+  add_subdirectory(CLI_tests)
+endif()
+
 # FIXME: should we have a test_all target?
